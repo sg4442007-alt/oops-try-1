@@ -1,0 +1,381 @@
+"""
+Digital Time Capsule
+--------------------
+Store text, photos and videos in a capsule that stays locked until a chosen
+date. Seal it for yourself, or for someone else to open later.
+
+OOP concepts used
+  1. Classes & objects : TimeCapsule, TextItem, PhotoItem, VideoItem
+  2. Encapsulation     : private attributes (__items, __open_date, __sealed ...)
+                         exposed only through properties and methods
+  3. Inheritance       : TextItem / MediaItem derive from CapsuleItem,
+                         PhotoItem / VideoItem derive from MediaItem
+  4. Polymorphism      : every item type overrides to_dict() and reveal(), and
+                         the capsule treats them all the same way
+
+Note: the lock is date-based and honour-system. Anyone who can read the
+capsule folder could read the files. For real secrecy, add encryption.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import uuid
+import webbrowser
+from abc import ABC, abstractmethod
+from datetime import date, datetime
+from pathlib import Path
+
+DATE_FORMAT = "%Y-%m-%d"
+
+
+class CapsuleLockedError(Exception):
+    """Raised when someone tries to open a capsule too early."""
+
+
+class CapsuleSealedError(Exception):
+    """Raised when someone tries to change a capsule that is already sealed."""
+
+
+# --------------------------------------------------------------------------
+# Inheritance: abstract base class for everything a capsule can hold
+# --------------------------------------------------------------------------
+class CapsuleItem(ABC):
+    kind = "item"
+    _registry: dict[str, type] = {}
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Concrete subclasses register themselves so they can be rebuilt from JSON.
+        if "kind" in cls.__dict__:
+            CapsuleItem._registry[cls.kind] = cls
+
+    def __init__(self, title: str, note: str = ""):
+        if not title.strip():
+            raise ValueError("Title cannot be empty.")
+        self._title = title.strip()
+        self._note = note.strip()
+        self._added_on = datetime.now().isoformat(timespec="seconds")
+
+    # Encapsulation: read-only access through properties
+    @property
+    def title(self) -> str:
+        return self._title
+
+    @property
+    def note(self) -> str:
+        return self._note
+
+    @property
+    def added_on(self) -> str:
+        return self._added_on
+
+    # Polymorphism: each subclass supplies its own version of these
+    @abstractmethod
+    def reveal(self) -> str:
+        """Return what the recipient sees when the capsule is opened."""
+
+    @abstractmethod
+    def _extra_to_dict(self, media_dir: Path) -> dict:
+        """Subclass-specific data to be saved."""
+
+    @abstractmethod
+    def _restore(self, data: dict, media_dir: Path) -> None:
+        """Subclass-specific loading."""
+
+    def to_dict(self, media_dir: Path) -> dict:
+        data = {
+            "kind": self.kind,
+            "title": self._title,
+            "note": self._note,
+            "added_on": self._added_on,
+        }
+        data.update(self._extra_to_dict(media_dir))
+        return data
+
+    @staticmethod
+    def from_dict(data: dict, media_dir: Path) -> "CapsuleItem":
+        item_cls = CapsuleItem._registry[data["kind"]]
+        obj = item_cls.__new__(item_cls)
+        CapsuleItem.__init__(obj, data["title"], data.get("note", ""))
+        obj._added_on = data["added_on"]
+        obj._restore(data, media_dir)
+        return obj
+
+    def __str__(self) -> str:
+        return f"[{self.kind}] {self._title}"
+
+
+class TextItem(CapsuleItem):
+    kind = "text"
+
+    def __init__(self, title: str, content: str, note: str = ""):
+        super().__init__(title, note)
+        self.__content = content  # private
+
+    def reveal(self) -> str:
+        header = f"{self}  (written {self.added_on})"
+        extra = f"\n  Note: {self.note}" if self.note else ""
+        return f"{header}{extra}\n\n{self.__content}\n"
+
+    def _extra_to_dict(self, media_dir: Path) -> dict:
+        return {"content": self.__content}
+
+    def _restore(self, data: dict, media_dir: Path) -> None:
+        self.__content = data["content"]
+
+
+class MediaItem(CapsuleItem):
+    """Shared behaviour for files (photos, videos). Not used directly."""
+
+    ALLOWED_EXTENSIONS: set[str] = set()
+
+    def __init__(self, title: str, source_path: str, note: str = ""):
+        super().__init__(title, note)
+        path = Path(source_path).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"File not found: {path}")
+        if path.suffix.lower() not in self.ALLOWED_EXTENSIONS:
+            allowed = ", ".join(sorted(self.ALLOWED_EXTENSIONS))
+            raise ValueError(f"Unsupported file type '{path.suffix}'. Allowed: {allowed}")
+        self.__source = path
+        self.__stored_name: str | None = None
+
+    def _extra_to_dict(self, media_dir: Path) -> dict:
+        # Copy the file into the capsule's media folder when saving.
+        if self.__stored_name is None:
+            media_dir.mkdir(parents=True, exist_ok=True)
+            self.__stored_name = f"{uuid.uuid4().hex[:8]}_{self.__source.name}"
+            shutil.copy2(self.__source, media_dir / self.__stored_name)
+        return {"file": self.__stored_name}
+
+    def _restore(self, data: dict, media_dir: Path) -> None:
+        self.__source = media_dir / data["file"]
+        self.__stored_name = data["file"]
+
+    @property
+    def file_path(self) -> Path:
+        return self.__source
+
+    def reveal(self) -> str:
+        extra = f"\n  Note: {self.note}" if self.note else ""
+        return f"{self}  (added {self.added_on}){extra}\n  File: {self.file_path}\n"
+
+    def launch(self) -> None:
+        """Open the file in the default viewer/player."""
+        webbrowser.open(self.file_path.resolve().as_uri())
+
+
+class PhotoItem(MediaItem):
+    kind = "photo"
+    ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
+
+    def reveal(self) -> str:  # polymorphism: photo-specific wording
+        return "Photo " + super().reveal()
+
+
+class VideoItem(MediaItem):
+    kind = "video"
+    ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+
+    def reveal(self) -> str:  # polymorphism: video-specific wording
+        return "Video " + super().reveal()
+
+
+# --------------------------------------------------------------------------
+# Classes & objects + encapsulation: the capsule itself
+# --------------------------------------------------------------------------
+class TimeCapsule:
+    def __init__(self, name: str, owner: str, recipient: str,
+                 open_date: date, message: str = ""):
+        if open_date <= date.today():
+            raise ValueError("Open date must be in the future.")
+        self.__name = name.strip()
+        self.__owner = owner.strip()
+        self.__recipient = recipient.strip() or owner.strip()
+        self.__open_date = open_date
+        self.__message = message.strip()
+        self.__items: list[CapsuleItem] = []
+        self.__sealed = False
+
+    # Read-only properties
+    @property
+    def name(self) -> str:
+        return self.__name
+
+    @property
+    def owner(self) -> str:
+        return self.__owner
+
+    @property
+    def recipient(self) -> str:
+        return self.__recipient
+
+    @property
+    def open_date(self) -> date:
+        return self.__open_date
+
+    @property
+    def is_sealed(self) -> bool:
+        return self.__sealed
+
+    @property
+    def item_count(self) -> int:
+        # Only the count is public; contents stay hidden until opening.
+        return len(self.__items)
+
+    def is_openable(self, today: date | None = None) -> bool:
+        return (today or date.today()) >= self.__open_date
+
+    def days_left(self, today: date | None = None) -> int:
+        return max(0, (self.__open_date - (today or date.today())).days)
+
+    # Actions
+    def add_item(self, item: CapsuleItem) -> None:
+        if self.__sealed:
+            raise CapsuleSealedError("This capsule is sealed and cannot be changed.")
+        self.__items.append(item)
+
+    def seal(self, folder: str | Path) -> Path:
+        if not self.__items:
+            raise ValueError("Add at least one item before sealing.")
+        folder = Path(folder)
+        media_dir = folder / "media"
+        folder.mkdir(parents=True, exist_ok=True)
+        data = {
+            "name": self.__name,
+            "owner": self.__owner,
+            "recipient": self.__recipient,
+            "open_date": self.__open_date.strftime(DATE_FORMAT),
+            "message": self.__message,
+            "sealed_on": datetime.now().isoformat(timespec="seconds"),
+            "items": [item.to_dict(media_dir) for item in self.__items],
+        }
+        (folder / "capsule.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+        self.__sealed = True
+        return folder
+
+    def open(self, today: date | None = None) -> list[CapsuleItem]:
+        if not self.is_openable(today):
+            raise CapsuleLockedError(
+                f"'{self.__name}' is locked for {self.days_left(today)} more day(s) "
+                f"(opens on {self.__open_date})."
+            )
+        return list(self.__items)
+
+    @property
+    def message(self) -> str:
+        # The letter is part of the contents, so it is also locked.
+        if not self.is_openable():
+            raise CapsuleLockedError("Message is locked until the open date.")
+        return self.__message
+
+    @classmethod
+    def load(cls, folder: str | Path) -> "TimeCapsule":
+        folder = Path(folder)
+        data = json.loads((folder / "capsule.json").read_text(encoding="utf-8"))
+        capsule = cls.__new__(cls)  # skip the 'future date' check for old capsules
+        capsule._TimeCapsule__name = data["name"]
+        capsule._TimeCapsule__owner = data["owner"]
+        capsule._TimeCapsule__recipient = data["recipient"]
+        capsule._TimeCapsule__open_date = datetime.strptime(data["open_date"], DATE_FORMAT).date()
+        capsule._TimeCapsule__message = data["message"]
+        capsule._TimeCapsule__sealed = True
+        capsule._TimeCapsule__items = [
+            CapsuleItem.from_dict(d, folder / "media") for d in data["items"]
+        ]
+        return capsule
+
+
+# --------------------------------------------------------------------------
+# Simple command-line interface
+# --------------------------------------------------------------------------
+def ask_date(prompt: str) -> date:
+    while True:
+        try:
+            return datetime.strptime(input(prompt).strip(), DATE_FORMAT).date()
+        except ValueError:
+            print("  Please use YYYY-MM-DD, e.g. 2030-01-01.")
+
+
+def create_flow() -> None:
+    print("\n--- Create a time capsule ---")
+    name = input("Capsule name: ")
+    owner = input("Your name: ")
+    recipient = input("Who will open it? (Enter = yourself): ")
+    while True:
+        open_date = ask_date("Open date (YYYY-MM-DD): ")
+        try:
+            capsule = TimeCapsule(name, owner, recipient, open_date,
+                                  input("A letter to the future (optional): "))
+            break
+        except ValueError as err:
+            print(f"  {err}")
+
+    while True:
+        choice = input("\nAdd [t]ext, [p]hoto, [v]ideo, or [d]one: ").strip().lower()
+        if choice == "d":
+            break
+        try:
+            title = input("  Title: ")
+            if choice == "t":
+                item = TextItem(title, input("  Write your text: "))
+            elif choice == "p":
+                item = PhotoItem(title, input("  Photo file path: "))
+            elif choice == "v":
+                item = VideoItem(title, input("  Video file path: "))
+            else:
+                print("  Choose t, p, v or d.")
+                continue
+            capsule.add_item(item)
+            print(f"  Added: {item}")
+        except (ValueError, FileNotFoundError) as err:
+            print(f"  Could not add: {err}")
+
+    try:
+        folder = capsule.seal(Path("capsules") / name.strip().replace(" ", "_"))
+        print(f"\nSealed! Saved to {folder} ({capsule.item_count} items). "
+              f"Opens on {capsule.open_date}.")
+    except ValueError as err:
+        print(f"\n{err}")
+
+
+def open_flow() -> None:
+    print("\n--- Open a time capsule ---")
+    folder = input("Capsule folder (e.g. capsules/My_Capsule): ").strip()
+    try:
+        capsule = TimeCapsule.load(folder)
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        print("Could not read a capsule from that folder.")
+        return
+
+    print(f"Capsule '{capsule.name}' from {capsule.owner} to {capsule.recipient} "
+          f"({capsule.item_count} items)")
+    try:
+        items = capsule.open()
+    except CapsuleLockedError as err:
+        print(f"Still locked: {err}")
+        return
+
+    print(f"\nMessage:\n{capsule.message}\n")
+    for item in items:
+        print(item.reveal())  # polymorphism: each type reveals itself differently
+        if isinstance(item, MediaItem) and input("  Open this file now? (y/n): ").lower() == "y":
+            item.launch()
+
+
+def main() -> None:
+    while True:
+        print("\n=== Time Capsule ===\n1) Create and seal a capsule\n2) Open a capsule\n3) Quit")
+        choice = input("Choose: ").strip()
+        if choice == "1":
+            create_flow()
+        elif choice == "2":
+            open_flow()
+        elif choice == "3":
+            break
+
+
+if __name__ == "__main__":
+    main()
